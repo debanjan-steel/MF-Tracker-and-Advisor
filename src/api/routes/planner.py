@@ -9,7 +9,7 @@ Investment planner routes:
   - Capital gains tax pack
 """
 from __future__ import annotations
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel
@@ -117,6 +117,315 @@ def allocation_advice(body: AllocationRequest, user: dict = Depends(get_current_
 # Tactical Market Timing & High-Conviction Fund Recommendation Plan
 # ─────────────────────────────────────────────────────────────────────────────
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+_SHORT_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+_FULL_MONTHS = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+def _today_ist() -> date:
+    """Return the current calendar date in Indian Standard Time (IST)."""
+    return datetime.now(IST).date()
+
+
+def _month_slot(year: int, month: int) -> dict:
+    short = _SHORT_MONTHS[month - 1]
+    full = _FULL_MONTHS[month - 1]
+    return {
+        "month": month,
+        "year": year,
+        "short": short,
+        "full": full,
+        "label": f"{short} {year}",
+        "full_label": f"{full} {year}",
+    }
+
+
+def _build_dynamic_plan_calendar(today: Optional[date] = None) -> dict:
+    """Build dynamic Indian Financial Year schedule, catalysts, and month slots anchored to `today`."""
+    cur = today or _today_ist()
+    fy_start_year = cur.year - 1 if cur.month <= 3 else cur.year
+    fy_end_year = fy_start_year + 1
+    fy_label = f"FY {fy_start_year}-{str(fy_end_year)[-2:]}"
+
+    remaining_months = []
+    m, y = cur.month, cur.year
+    while y < fy_end_year or (y == fy_end_year and m <= 3):
+        remaining_months.append(_month_slot(y, m))
+        m += 1
+        if m > 12:
+            m = 1
+            y += 1
+
+    m0 = remaining_months[0]
+    next_cal_m = 1 if m0["month"] == 12 else m0["month"] + 1
+    next_cal_y = m0["year"] + 1 if m0["month"] == 12 else m0["year"]
+    next_cal = _month_slot(next_cal_y, next_cal_m)
+
+    crude_range = (
+        f"Ongoing ({m0['short']}–{next_cal['short']} {m0['year']})"
+        if m0["year"] == next_cal["year"]
+        else f"Ongoing ({m0['label']}–{next_cal['label']})"
+    )
+
+    mpc_months = (2, 4, 6, 8, 10, 12)
+    mpc_year = cur.year
+    mpc_month = next((mm for mm in mpc_months if mm > cur.month or (mm == cur.month and cur.day <= 6)), None)
+    if mpc_month is None:
+        mpc_month = 2
+        mpc_year = cur.year + 1
+    next_mpc_date = f"{mpc_year}-{mpc_month:02d}-06"
+
+    budget_date = date(fy_end_year, 2, 1)
+    if cur <= budget_date:
+        budget_catalyst = {
+            "event": f"Union Budget {fy_end_year} Pre-Announcement Volatility",
+            "date": f"{fy_end_year}-02-01",
+            "impact": "Historically drives institutional sector rotation and a ±5% small/mid-cap consolidation.",
+            "action": "Execute the Nippon India Small Cap dip entry prior to budget run-up.",
+        }
+    else:
+        budget_catalyst = {
+            "event": f"{fy_label} Year-End Institutional Rebalancing & Tax Flows",
+            "date": f"{fy_end_year}-03-15",
+            "impact": "Quarter-end institutional rebalancing and ELSS/tax-saving inflows often trigger short-term mid/small-cap swings.",
+            "action": "Complete remaining equity tranches ahead of March 31 FY close.",
+        }
+
+    return {
+        "fy_label": fy_label,
+        "fy_end_year": fy_end_year,
+        "remaining_months": remaining_months,
+        "crude_range": crude_range,
+        "next_mpc_date": next_mpc_date,
+        "budget_catalyst": budget_catalyst,
+    }
+
+
+def _build_dynamic_roadmap(
+    cal: dict,
+    capital: float,
+    large_amt: float,
+    mid_amt: float,
+    small_amt: float,
+    is_tactical: bool,
+) -> list[dict]:
+    """Generate a calendar-accurate month-by-month execution roadmap through March 31."""
+    months = cal["remaining_months"]
+    n = len(months)
+    m1 = months[0]
+    m2 = months[1] if n >= 2 else m1
+    m3 = months[2] if n >= 3 else m2
+    m4 = months[3] if n >= 4 else m3
+    m_final = months[-1]
+
+    tranche1_deployed = round(large_amt / 2 + mid_amt / 2, 2)
+    remaining_pool = round(capital - tranche1_deployed, 2)
+    dip_deployed = round(small_amt + large_amt / 2, 2)
+    mid_second_deployed = round(mid_amt / 2, 2)
+
+    if n == 1:
+        return [
+            {
+                "month": f"{m1['label']} (Week 1 — Immediate Anchor)",
+                "action": (
+                    f"Deploy ₹{large_amt/2:,.0f} in Parag Parikh Flexi Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Park remaining ₹{remaining_pool:,.0f} in ICICI Liquid Fund."
+                    if is_tactical
+                    else f"Deploy Tranche 1: ₹{large_amt/2:,.0f} in Nippon India Large Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Keep remaining capital ready in bank."
+                ),
+                "deployed_equity": tranche1_deployed,
+                "parked_liquid": remaining_pool if is_tactical else 0.0,
+                "status": "IMMEDIATE_ACTION",
+            },
+            {
+                "month": f"{m1['label']} (Weeks 2–4 — ⚡ Dip & FY Settlement)",
+                "action": (
+                    f"Sweep ₹{small_amt:,.0f} into Nippon India Small Cap + ₹{large_amt/2:,.0f} into Parag Parikh + ₹{mid_amt/2:,.0f} into Motilal Oswal Midcap before March 31."
+                    if is_tactical
+                    else f"Deploy full ₹{small_amt:,.0f} into Nippon India Small Cap + remaining ₹{large_amt/2:,.0f} Large Cap + ₹{mid_amt/2:,.0f} Midcap before March 31!"
+                ),
+                "deployed_equity": round(dip_deployed + mid_second_deployed, 2),
+                "parked_liquid": 0.0,
+                "status": "FY_COMPLETE",
+            },
+        ]
+
+    if n == 2:
+        return [
+            {
+                "month": f"{m1['label']} (Month 1 — Immediate)",
+                "action": (
+                    f"Deploy ₹{large_amt/2:,.0f} in Parag Parikh Flexi Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Park remaining ₹{remaining_pool:,.0f} in ICICI Liquid Fund."
+                    if is_tactical
+                    else f"Deploy Tranche 1: ₹{large_amt/2:,.0f} in Nippon India Large Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Keep remaining capital ready in bank."
+                ),
+                "deployed_equity": tranche1_deployed,
+                "parked_liquid": remaining_pool if is_tactical else 0.0,
+                "status": "IMMEDIATE_ACTION",
+            },
+            {
+                "month": f"{m2['label']} (Month 2 — ⚡ Dip Trigger & FY Settlement)",
+                "action": (
+                    f"Sweep ₹{small_amt:,.0f} into Nippon India Small Cap on dip + ₹{large_amt/2:,.0f} Parag Parikh + ₹{mid_amt/2:,.0f} Motilal Oswal Midcap. 100% deployed before March 31!"
+                    if is_tactical
+                    else f"Deploy ₹{small_amt:,.0f} into Nippon India Small Cap on dip + Tranche 2 Large Cap (₹{large_amt/2:,.0f}) + Tranche 2 Midcap (₹{mid_amt/2:,.0f}) before March 31!"
+                ),
+                "deployed_equity": round(dip_deployed + mid_second_deployed, 2),
+                "parked_liquid": 0.0,
+                "status": "FY_COMPLETE",
+            },
+        ]
+
+    if n == 3:
+        return [
+            {
+                "month": f"{m1['label']} (Month 1 — Immediate)",
+                "action": (
+                    f"Deploy ₹{large_amt/2:,.0f} in Parag Parikh Flexi Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Park remaining ₹{remaining_pool:,.0f} in ICICI Liquid Fund."
+                    if is_tactical
+                    else f"Deploy Tranche 1: ₹{large_amt/2:,.0f} in Nippon India Large Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Keep remaining capital ready in bank."
+                ),
+                "deployed_equity": tranche1_deployed,
+                "parked_liquid": remaining_pool if is_tactical else 0.0,
+                "status": "IMMEDIATE_ACTION",
+            },
+            {
+                "month": f"{m2['label']} (Month 2 — ⚡ Dip Trigger Window)",
+                "action": (
+                    f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹{small_amt:,.0f} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹{large_amt/2:,.0f})."
+                    if is_tactical
+                    else f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹{small_amt:,.0f} into Nippon India Small Cap + Tranche 2 of Large Cap (₹{large_amt/2:,.0f})."
+                ),
+                "deployed_equity": dip_deployed,
+                "parked_liquid": mid_second_deployed if is_tactical else 0.0,
+                "status": "TACTICAL_BUY_DIP",
+            },
+            {
+                "month": f"{m3['label']} (Month 3 — Final Tranche & FY Settlement)",
+                "action": (
+                    f"Deploy remaining ₹{mid_amt/2:,.0f} from Liquid → Motilal Oswal Midcap. 100% of your ₹{capital:,.0f} is deployed before March 31!"
+                    if is_tactical
+                    else f"Deploy remaining ₹{mid_amt/2:,.0f} into Motilal Oswal Midcap. 100% of your ₹{capital:,.0f} is fully deployed before March 31!"
+                ),
+                "deployed_equity": mid_second_deployed,
+                "parked_liquid": 0.0,
+                "status": "FY_COMPLETE",
+            },
+        ]
+
+    if n == 4:
+        m3_tag = "Budget Rebalance" if m3["short"] == "Feb" else "Earnings Rebalance"
+        return [
+            {
+                "month": f"{m1['label']} (Month 1 — Immediate)",
+                "action": (
+                    f"Deploy ₹{large_amt/2:,.0f} in Parag Parikh Flexi Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Park remaining ₹{remaining_pool:,.0f} in ICICI Liquid Fund."
+                    if is_tactical
+                    else f"Deploy Tranche 1: ₹{large_amt/2:,.0f} in Nippon India Large Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Keep remaining capital ready in bank."
+                ),
+                "deployed_equity": tranche1_deployed,
+                "parked_liquid": remaining_pool if is_tactical else 0.0,
+                "status": "IMMEDIATE_ACTION",
+            },
+            {
+                "month": f"{m2['label']} (Month 2 — ⚡ Dip Trigger Window)",
+                "action": (
+                    f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹{small_amt:,.0f} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹{large_amt/2:,.0f})."
+                    if is_tactical
+                    else f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹{small_amt:,.0f} directly into Nippon India Small Cap. Deploy Tranche 2 of Large Cap (₹{large_amt/2:,.0f})."
+                ),
+                "deployed_equity": dip_deployed,
+                "parked_liquid": mid_second_deployed if is_tactical else 0.0,
+                "status": "TACTICAL_BUY_DIP",
+            },
+            {
+                "month": f"{m3['label']} (Month 3 — {m3_tag})",
+                "action": (
+                    f"Post-Union Budget & policy clarity: Deploy remaining ₹{mid_amt/2:,.0f} from Liquid → Motilal Oswal Midcap."
+                    if is_tactical
+                    else f"Post-Union Budget clarity: Deploy remaining ₹{mid_amt/2:,.0f} into Motilal Oswal Midcap."
+                ),
+                "deployed_equity": mid_second_deployed,
+                "parked_liquid": 0.0,
+                "status": "FINAL_TRANCHE",
+            },
+            {
+                "month": f"{m4['label']} (Month 4 — FY Settlement)",
+                "action": (
+                    f"100% of your ₹{capital:,.0f} is fully deployed before March 31 with zero tax lag and optimal entry prices!"
+                    if is_tactical
+                    else f"100% of your ₹{capital:,.0f} is fully deployed into pure equities (Large, Mid & Small Cap) before March 31!"
+                ),
+                "deployed_equity": round(capital, 2),
+                "parked_liquid": 0.0,
+                "status": "FY_COMPLETE",
+            },
+        ]
+
+    # n >= 5 (Apr–Nov)
+    m4_tag = "Budget Rebalance" if m4["short"] == "Feb" else "Macro Rebalance"
+    return [
+        {
+            "month": f"{m1['label']} (Month 1 — Immediate)",
+            "action": (
+                f"Deploy ₹{large_amt/2:,.0f} in Parag Parikh Flexi Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Park remaining ₹{remaining_pool:,.0f} in ICICI Liquid Fund."
+                if is_tactical
+                else f"Deploy Tranche 1: ₹{large_amt/2:,.0f} in Nippon India Large Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Keep remaining capital ready in bank."
+            ),
+            "deployed_equity": tranche1_deployed,
+            "parked_liquid": remaining_pool if is_tactical else 0.0,
+            "status": "IMMEDIATE_ACTION",
+        },
+        {
+            "month": f"{m2['label']} (Month 2 — Event Watch)",
+            "action": (
+                "Macro & RBI policy watch. Hold liquid reserve earning ~6.8% p.a. Monitor Small-Cap valuation cooldown."
+                if is_tactical
+                else "Macro & policy watch. Hold remaining capital in bank. Monitor Small-Cap valuation cooldown."
+            ),
+            "deployed_equity": 0.0,
+            "parked_liquid": remaining_pool if is_tactical else 0.0,
+            "status": "HOLD_AND_EARN",
+        },
+        {
+            "month": f"{m3['label']} (Month 3 — ⚡ Dip Trigger Window)",
+            "action": (
+                f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹{small_amt:,.0f} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹{large_amt/2:,.0f})."
+                if is_tactical
+                else f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹{small_amt:,.0f} directly into Nippon India Small Cap. Deploy Tranche 2 of Large Cap (₹{large_amt/2:,.0f})."
+            ),
+            "deployed_equity": dip_deployed,
+            "parked_liquid": mid_second_deployed if is_tactical else 0.0,
+            "status": "TACTICAL_BUY_DIP",
+        },
+        {
+            "month": f"{m4['label']} (Month 4 — {m4_tag})",
+            "action": (
+                f"Rebalance tranche: Deploy remaining ₹{mid_amt/2:,.0f} from Liquid → Motilal Oswal Midcap."
+                if is_tactical
+                else f"Rebalance tranche: Deploy remaining ₹{mid_amt/2:,.0f} into Motilal Oswal Midcap."
+            ),
+            "deployed_equity": mid_second_deployed,
+            "parked_liquid": 0.0,
+            "status": "FINAL_TRANCHE",
+        },
+        {
+            "month": f"{m_final['label']} (Month {n} — FY Settlement)",
+            "action": (
+                f"100% of your ₹{capital:,.0f} is fully deployed before March 31 with zero tax lag and optimal entry prices!"
+                if is_tactical
+                else f"100% of your ₹{capital:,.0f} is fully deployed into pure equities (Large, Mid & Small Cap) before March 31!"
+            ),
+            "deployed_equity": round(capital, 2),
+            "parked_liquid": 0.0,
+            "status": "FY_COMPLETE",
+        },
+    ]
+
+
 class TacticalPlanRequest(BaseModel):
     capital: float = 100000.0
     monthly_limit: Optional[float] = None
@@ -131,8 +440,8 @@ def tactical_plan(body: TacticalPlanRequest):
     1. Market timing & macro event forecast (crude shocks, RBI MPC, budget)
     2. Dynamic cap split based on category thermometers & strategy mode (Strict Pure Equity vs Tactical Dynamic)
     3. High-conviction fund recommendations with historical CAGR, Sharpe, max drawdown
-    4. Nippon India Small Cap predicted dip timing trigger (wait 60 days vs buy now)
-    5. Master month-by-month execution roadmap before March 31
+    4. Nippon India Small Cap predicted dip timing trigger (wait vs buy now)
+    5. Master month-by-month execution roadmap before March 31 anchored to current IST date
     """
     capital = max(1000.0, float(body.capital))
     strategy_mode = body.strategy_mode if body.strategy_mode in ("tactical", "strict_equity") else "strict_equity"
@@ -158,26 +467,51 @@ def tactical_plan(body: TacticalPlanRequest):
     else:
         posture = "CAPITAL_SAFE"
 
-    # Macro Catalysts & Event Predictions (shared across strategies)
+    cal = _build_dynamic_plan_calendar()
+    months = cal["remaining_months"]
+    n_months = len(months)
+    m1 = months[0]
+    m2 = months[1] if n_months >= 2 else m1
+    m3 = months[2] if n_months >= 3 else m2
+    m4 = months[3] if n_months >= 4 else m3
+    m_final = months[-1]
+
+    dip_slot = m3 if n_months >= 5 else m2
+    mid_second_slot = m4 if n_months >= 5 else (m3 if n_months == 4 else m_final)
+    dip_lead_start = m2 if n_months >= 5 else m1
+    predicted_dip_window = m1["full_label"] if n_months == 1 else f"{dip_lead_start['full_label']} – {dip_slot['full_label']}"
+
+    large_action_timing = (
+        f"Deploy 100% Now in {m1['label']} (Final FY month)"
+        if n_months == 1
+        else f"Deploy 50% Now ({m1['label']}), 50% in {dip_slot['label']}"
+    )
+    mid_action_timing = (
+        f"Deploy in 2 Weekly Tranches within {m1['label']}"
+        if n_months == 1
+        else f"Deploy in 2 Tranches: 50% in {m1['label']}, 50% in {mid_second_slot['label']}"
+    )
+    small_action_timing = (
+        f"⚠️ Stagger Entry — Deploy across 2 weekly tranches in {m1['label']} before Mar 31"
+        if n_months == 1
+        else f"⚠️ DO NOT BUY ALL TODAY — Trigger in {dip_slot['label']} upon Dip"
+    )
+
+    # Macro Catalysts & Event Predictions (dynamically anchored to today's IST calendar)
     macro_catalysts = [
         {
             "event": "Brent Crude Volatility & Currency Pressure",
-            "date": "Ongoing (Nov–Dec 2026)",
+            "date": cal["crude_range"],
             "impact": "Crude above $82 exerts pressure on Indian high-beta small caps. Historically triggers 4–7% pullbacks.",
             "action": "Stagger high-beta small-cap allocations into market dips.",
         },
         {
             "event": "RBI Monetary Policy Committee (MPC)",
-            "date": "2026-12-04",
+            "date": cal["next_mpc_date"],
             "impact": "Rate stance guidance. Policy stability favors large-cap earnings visibility.",
             "action": "Large cap core tranches benefit from policy clarity.",
         },
-        {
-            "event": "Union Budget 2027 Pre-Announcement Volatility",
-            "date": "2027-02-01",
-            "impact": "Historically drives institutional sector rotation and a ±5% small/mid-cap consolidation.",
-            "action": "Execute the Nippon India Small Cap dip entry prior to budget run-up.",
-        },
+        cal["budget_catalyst"],
     ]
 
     # 2. Dynamic Cap Split & Thermometers
@@ -227,7 +561,7 @@ def tactical_plan(body: TacticalPlanRequest):
                 "temperature_label": "OVERHEATED",
                 "temperature_emoji": "🌋",
                 "valuation_status": "Overheated (Historical P/E 82nd percentile)",
-                "rationale": "High correction vulnerability. Model predicts a 4–6% mean-reversion dip in 60 days.",
+                "rationale": "High correction vulnerability. Model predicts a 4–6% mean-reversion dip.",
                 "color": "text-orange-400 bg-orange-900/20 border-orange-700",
             },
         ]
@@ -243,7 +577,7 @@ def tactical_plan(body: TacticalPlanRequest):
                 "max_drawdown": -15.8,
                 "allocation_pct": large_pct,
                 "allocation_amount": large_amt,
-                "action_timing": "Deploy 50% Now (Month 1), 50% in Month 3",
+                "action_timing": large_action_timing,
                 "timing_rationale": "Superior pure large-cap alpha and bluechip governance. Direct equity compounder.",
                 "is_dip_trigger": False,
             },
@@ -257,7 +591,7 @@ def tactical_plan(body: TacticalPlanRequest):
                 "max_drawdown": -18.5,
                 "allocation_pct": mid_pct,
                 "allocation_amount": mid_amt,
-                "action_timing": "Deploy in 2 Tranches: 50% in Month 1, 50% in Month 4",
+                "action_timing": mid_action_timing,
                 "timing_rationale": "High earnings quality. Phased tranches prevent top-of-cycle risk.",
                 "is_dip_trigger": False,
             },
@@ -271,52 +605,16 @@ def tactical_plan(body: TacticalPlanRequest):
                 "max_drawdown": -22.1,
                 "allocation_pct": small_pct,
                 "allocation_amount": small_amt,
-                "action_timing": "⚠️ DO NOT BUY ALL TODAY — Trigger in Month 3 upon Dip",
-                "timing_rationale": f"Category is running hot (78/100). Model forecasts a 4–6% pullback window. Keep ₹{small_amt:,.0f} uninvested in bank/cash, deploy on dip alert in Month 3!",
+                "action_timing": small_action_timing,
+                "timing_rationale": f"Category is running hot (78/100). Model forecasts a 4–6% pullback window. Keep ₹{small_amt:,.0f} uninvested in bank/cash, deploy on dip alert in {dip_slot['label']}!",
                 "is_dip_trigger": True,
                 "predicted_dip_pct": 5.2,
-                "predicted_dip_window": "December 2026 – January 2027",
+                "predicted_dip_window": predicted_dip_window,
             },
         ]
 
-        roadmap = [
-            {
-                "month": "Nov 2026 (Month 1 — Immediate)",
-                "action": f"Deploy Tranche 1: ₹{large_amt/2:,.0f} in Nippon India Large Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Keep remaining capital ready in bank.",
-                "deployed_equity": round(large_amt / 2 + mid_amt / 2, 2),
-                "parked_liquid": 0.0,
-                "status": "IMMEDIATE_ACTION",
-            },
-            {
-                "month": "Dec 2026 (Month 2 — Event Watch)",
-                "action": "RBI MPC rate decision. Hold remaining capital in bank. Monitor Small-Cap valuation cooldown.",
-                "deployed_equity": 0.0,
-                "parked_liquid": 0.0,
-                "status": "HOLD_AND_EARN",
-            },
-            {
-                "month": "Jan 2027 (Month 3 — ⚡ Dip Trigger Window)",
-                "action": f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹{small_amt:,.0f} directly into Nippon India Small Cap. Deploy Tranche 2 of Large Cap (₹{large_amt/2:,.0f}).",
-                "deployed_equity": round(small_amt + large_amt / 2, 2),
-                "parked_liquid": 0.0,
-                "status": "TACTICAL_BUY_DIP",
-            },
-            {
-                "month": "Feb 2027 (Month 4 — Budget Rebalance)",
-                "action": f"Post-Union Budget clarity: Deploy remaining ₹{mid_amt/2:,.0f} into Motilal Oswal Midcap.",
-                "deployed_equity": round(mid_amt / 2, 2),
-                "parked_liquid": 0.0,
-                "status": "FINAL_TRANCHE",
-            },
-            {
-                "month": "Mar 2027 (Month 5 — FY Settlement)",
-                "action": f"100% of your ₹{capital:,.0f} is fully deployed into pure equities (Large, Mid & Small Cap) before March 31!",
-                "deployed_equity": round(capital, 2),
-                "parked_liquid": 0.0,
-                "status": "FY_COMPLETE",
-            },
-        ]
-        summary = f"100% Pure Equity Plan (Large, Mid, Small only). Market posture is {posture} (Score: {timing_score:.0f}/100). Deploy Large Cap anchor now, stagger Mid Cap, and reserve Small Cap capital for the predicted Jan pullback."
+        roadmap = _build_dynamic_roadmap(cal, capital, large_amt, mid_amt, small_amt, is_tactical=False)
+        summary = f"100% Pure Equity Plan (Large, Mid, Small only). Market posture is {posture} (Score: {timing_score:.0f}/100). Deploy Large Cap anchor now ({m1['label']}), stagger Mid Cap, and reserve Small Cap capital for the predicted {dip_slot['short']} pullback."
     else:
         # Tactical Dynamic (Includes Liquid & Flexi Cap)
         if posture in ("AGGRESSIVE", "GROWTH"):
@@ -362,7 +660,7 @@ def tactical_plan(body: TacticalPlanRequest):
                 "temperature_label": "OVERHEATED",
                 "temperature_emoji": "🌋",
                 "valuation_status": "Overheated (Historical P/E 82nd percentile)",
-                "rationale": "High correction vulnerability. Model predicts a 4–6% mean-reversion dip in 60 days.",
+                "rationale": "High correction vulnerability. Model predicts a 4–6% mean-reversion dip.",
                 "color": "text-orange-400 bg-orange-900/20 border-orange-700",
             },
             {
@@ -389,7 +687,7 @@ def tactical_plan(body: TacticalPlanRequest):
                 "max_drawdown": -14.2,
                 "allocation_pct": large_pct,
                 "allocation_amount": large_amt,
-                "action_timing": "Deploy 50% Now (Month 1), 50% in Month 3",
+                "action_timing": large_action_timing,
                 "timing_rationale": "Superior downside protection (only -14.2% max drawdown) and global equity hedge. Safe compounder.",
                 "is_dip_trigger": False,
             },
@@ -403,7 +701,7 @@ def tactical_plan(body: TacticalPlanRequest):
                 "max_drawdown": -18.5,
                 "allocation_pct": mid_pct,
                 "allocation_amount": mid_amt,
-                "action_timing": "Deploy in 2 Tranches: 50% in Month 1, 50% in Month 4",
+                "action_timing": mid_action_timing,
                 "timing_rationale": "High earnings quality. Phased entry protects against mid-cap profit-taking cycles.",
                 "is_dip_trigger": False,
             },
@@ -417,11 +715,11 @@ def tactical_plan(body: TacticalPlanRequest):
                 "max_drawdown": -22.1,
                 "allocation_pct": small_pct,
                 "allocation_amount": small_amt,
-                "action_timing": "⚠️ DO NOT BUY TODAY — Trigger in Month 3 upon 4–6% Dip",
-                "timing_rationale": "Category is running hot (78/100). Model forecasts a 4–6% correction window post-RBI / pre-budget. Park ₹{amt} in Liquid fund now, deploy on dip alert!".replace("{amt}", f"{small_amt:,.0f}"),
+                "action_timing": small_action_timing,
+                "timing_rationale": f"Category is running hot (78/100). Model forecasts a 4–6% correction window. Park ₹{small_amt:,.0f} in Liquid fund now, deploy on dip alert in {dip_slot['label']}!",
                 "is_dip_trigger": True,
                 "predicted_dip_pct": 5.2,
-                "predicted_dip_window": "December 2026 – January 2027",
+                "predicted_dip_window": predicted_dip_window,
             },
             {
                 "category": "Liquid Reserve",
@@ -439,44 +737,8 @@ def tactical_plan(body: TacticalPlanRequest):
             },
         ]
 
-        roadmap = [
-            {
-                "month": "Nov 2026 (Month 1 — Immediate)",
-                "action": f"Deploy ₹{large_amt/2:,.0f} in Parag Parikh Flexi Cap + ₹{mid_amt/2:,.0f} in Motilal Oswal Midcap. Park remaining ₹{capital - (large_amt/2 + mid_amt/2):,.0f} in ICICI Liquid Fund.",
-                "deployed_equity": round(large_amt / 2 + mid_amt / 2, 2),
-                "parked_liquid": round(capital - (large_amt / 2 + mid_amt / 2), 2),
-                "status": "IMMEDIATE_ACTION",
-            },
-            {
-                "month": "Dec 2026 (Month 2 — Event Watch)",
-                "action": "RBI MPC rate decision. Hold liquid reserve earning ~6.8% p.a. Monitor Small-Cap valuation cooldown.",
-                "deployed_equity": 0.0,
-                "parked_liquid": round(capital - (large_amt / 2 + mid_amt / 2), 2),
-                "status": "HOLD_AND_EARN",
-            },
-            {
-                "month": "Jan 2027 (Month 3 — ⚡ Dip Trigger Window)",
-                "action": f"Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹{small_amt:,.0f} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹{large_amt/2:,.0f}).",
-                "deployed_equity": round(small_amt + large_amt / 2, 2),
-                "parked_liquid": round(mid_amt / 2, 2),
-                "status": "TACTICAL_BUY_DIP",
-            },
-            {
-                "month": "Feb 2027 (Month 4 — Budget Rebalance)",
-                "action": f"Post-Union Budget clarity: Deploy remaining ₹{mid_amt/2:,.0f} from Liquid → Motilal Oswal Midcap.",
-                "deployed_equity": round(mid_amt / 2, 2),
-                "parked_liquid": 0.0,
-                "status": "FINAL_TRANCHE",
-            },
-            {
-                "month": "Mar 2027 (Month 5 — FY Settlement)",
-                "action": f"100% of your ₹{capital:,.0f} is fully deployed before March 31 with zero tax lag and optimal entry prices!",
-                "deployed_equity": round(capital, 2),
-                "parked_liquid": 0.0,
-                "status": "FY_COMPLETE",
-            },
-        ]
-        summary = f"Market posture is {posture} (Score: {timing_score:.0f}/100). Do NOT invest blindly today or do a mechanical equal SIP. Deploy Large/Flexi Cap now, hold small caps in Liquid Fund (~6.8% yield) to capture the predicted 4–6% dip in Jan."
+        roadmap = _build_dynamic_roadmap(cal, capital, large_amt, mid_amt, small_amt, is_tactical=True)
+        summary = f"Market posture is {posture} (Score: {timing_score:.0f}/100). Deploy Large/Flexi Cap now ({m1['label']}), hold small caps in Liquid Fund (~6.8% yield) to capture the predicted 4–6% dip in {dip_slot['short']}."
 
     return {
         "capital": capital,

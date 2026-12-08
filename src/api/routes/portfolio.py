@@ -4,6 +4,7 @@ src/api/routes/portfolio.py
 Portfolio routes: CAS upload, holdings management, portfolio X-ray.
 """
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import os
 import sqlite3
@@ -206,6 +207,25 @@ def get_holdings(user: dict = Depends(get_current_user)):
             (user_id,),
         )
         rows = cur.fetchall()
+
+        def _fetch_live_nav(scheme_code: int) -> Optional[float]:
+            try:
+                nav_info = data_manager.get_latest_nav(scheme_code)
+                if isinstance(nav_info, dict) and nav_info.get("nav"):
+                    return float(nav_info["nav"])
+            except Exception:
+                pass
+            return None
+
+        live_nav_map: dict[int, Optional[float]] = {}
+        unique_codes = list({int(r["scheme_code"]) for r in rows if r["scheme_code"]})
+        if len(unique_codes) == 1:
+            live_nav_map[unique_codes[0]] = _fetch_live_nav(unique_codes[0])
+        elif len(unique_codes) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(unique_codes))) as pool:
+                for code, nav_val in zip(unique_codes, pool.map(_fetch_live_nav, unique_codes)):
+                    live_nav_map[code] = nav_val
+
         holdings = []
         for r in rows:
             scheme_code = r["scheme_code"]
@@ -213,15 +233,7 @@ def get_holdings(user: dict = Depends(get_current_user)):
             avg_nav = float(r["avg_nav"])
             invested = float(r["invested_amount"])
 
-            # Live NAV fetch from MFAPI
-            live_nav = None
-            try:
-                nav_info = data_manager.get_latest_nav(scheme_code)
-                if isinstance(nav_info, dict) and nav_info.get("nav"):
-                    live_nav = float(nav_info["nav"])
-            except Exception:
-                pass
-
+            live_nav = live_nav_map.get(int(scheme_code)) if scheme_code else None
             if not live_nav or live_nav <= 0:
                 live_nav = avg_nav
 

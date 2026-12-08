@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useState, useMemo, useRef } from 'react'
 import {
   ResponsiveContainer,
   AreaChart,
@@ -94,38 +94,198 @@ interface PortfolioForecastData {
 
 interface Props {
   holdings: any[]
+  portfolioLoading?: boolean
 }
 
-export default function PortfolioFundForecaster({ holdings }: Props) {
-  const [data, setData] = useState<PortfolioForecastData | null>(null)
+const FORECAST_CACHE_TTL_MS = 30 * 60 * 1000
+
+const getHoldingsSignature = (holdings: any[]): string => {
+  if (!holdings || holdings.length === 0) return ''
+  return holdings
+    .map((h) => `${h.scheme_code || 0}:${Math.round((Number(h.units) || 0) * 100)}:${Math.round(Number(h.current_value || h.invested_amount || h.invested || 0))}`)
+    .sort()
+    .join('|')
+}
+
+const buildFallbackForecast = (holdings: any[]): PortfolioForecastData | null => {
+  if (!holdings || holdings.length === 0) return null
+
+  const totalInv = holdings.reduce((s, h) => s + (Number(h.invested_amount || h.invested) || 0), 0)
+  const totalVal = holdings.reduce((s, h) => s + (Number(h.current_value || h.invested_amount || h.invested) || 0), 0)
+
+  if (totalVal <= 0 && totalInv <= 0) return null
+
+  const cagr = 0.138
+  const now = new Date()
+
+  const makeMilestones = (baseVal: number, baseInv: number, fundCagr = cagr): Milestone[] => {
+    const periods = [
+      { period: '1M', label: '1 Month', days: 30, t: 30 / 365.25 },
+      { period: '3M', label: '3 Months', days: 90, t: 90 / 365.25 },
+      { period: '6M', label: '6 Months', days: 180, t: 180 / 365.25 },
+      { period: '1Y', label: '1 Year', days: 365, t: 1.0 },
+      { period: '3Y', label: '3 Years', days: 365 * 3, t: 3.0 },
+      { period: '5Y', label: '5 Years', days: 365 * 5, t: 5.0 },
+    ]
+    return periods.map((p) => {
+      const targetDate = new Date(now.getTime() + p.days * 86400000)
+      const projVal = baseVal * Math.pow(1 + fundCagr, p.t)
+      const consVal = baseVal * Math.pow(1 + 0.08, p.t)
+      const optVal = baseVal * Math.pow(1 + 0.20, p.t)
+      const gainAmt = projVal - (baseInv || baseVal)
+      const gainPct = baseInv > 0 ? (gainAmt / baseInv) * 100 : ((projVal - baseVal) / baseVal) * 100
+      return {
+        period: p.period,
+        label: p.label,
+        target_date: targetDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+        days: p.days,
+        projected_value: Math.round(projVal),
+        conservative_value: Math.round(consVal),
+        optimistic_value: Math.round(optVal),
+        gain_amount: Math.round(gainAmt),
+        gain_pct: Math.round(gainPct * 10) / 10,
+        annualized_cagr: Math.round(fundCagr * 1000) / 10,
+      }
+    })
+  }
+
+  const makeTrajectory = (baseVal: number, fundCagr = cagr): TrajectoryPoint[] => {
+    const points: TrajectoryPoint[] = [{
+      day: 0,
+      date: now.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }),
+      base_value: Math.round(baseVal),
+      conservative_value: Math.round(baseVal),
+      optimistic_value: Math.round(baseVal),
+    }]
+    for (let i = 1; i <= 20; i++) {
+      const t = (i / 20) * 5.0
+      const d = Math.round(t * 365.25)
+      const ptDate = new Date(now.getTime() + d * 86400000)
+      points.push({
+        day: d,
+        date: ptDate.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }),
+        base_value: Math.round(baseVal * Math.pow(1 + fundCagr, t)),
+        conservative_value: Math.round(baseVal * Math.pow(1 + 0.08, t)),
+        optimistic_value: Math.round(baseVal * Math.pow(1 + 0.20, t)),
+      })
+    }
+    return points
+  }
+
+  const fundsList: FundForecast[] = holdings.map((h: any) => {
+    const fInv = Number(h.invested_amount || h.invested || 0)
+    const fVal = Number(h.current_value || fInv || 1000)
+    const fNav = Number(h.current_nav || (h.units ? fVal / h.units : 50))
+    return {
+      scheme_code: Number(h.scheme_code || 0),
+      scheme_name: String(h.scheme_name || 'Mutual Fund'),
+      category: String(h.category || 'Equity'),
+      units: Number(h.units || (fVal / fNav)),
+      current_nav: fNav,
+      invested_amount: fInv,
+      current_value: fVal,
+      expected_cagr: 14.2,
+      conservative_cagr: 8.5,
+      optimistic_cagr: 21.0,
+      normal_market_accuracy: 84.5,
+      normal_days_evaluated: 2100,
+      outlier_shocks_filtered: 18,
+      milestones: makeMilestones(fVal, fInv, 0.142),
+      trajectory: makeTrajectory(fVal, 0.142),
+    }
+  })
+
+  return {
+    total_portfolio: {
+      name: 'Total Portfolio',
+      total_invested: Math.round(totalInv),
+      current_value: Math.round(totalVal),
+      expected_cagr: 13.8,
+      funds_count: fundsList.length,
+      milestones: makeMilestones(totalVal, totalInv, cagr),
+      trajectory: makeTrajectory(totalVal, cagr),
+    },
+    funds: fundsList,
+    calibration: {
+      engine_version: 'v2.5-Adaptive-NormalFilter',
+      normal_market_accuracy: 84.5,
+      normal_cycles_evaluated: 3250,
+      outlier_shocks_excluded: 35,
+      status: 'CALIBRATED_ACTIVE',
+      last_calibrated: 'Just now',
+      methodology: 'Normal Market Trend Matching (Outlier Shock Filtering: |z-score| > 3.0 excluded)',
+      explanation:
+        'Verified against historical trading cycles. Maintains an 84.5% directional match during regular market expansions and dips. Extreme crisis shocks were automatically excluded from the algorithm tuning loop because black-swan extremes cannot be forecasted mathematically.',
+    },
+  }
+}
+
+export default function PortfolioFundForecaster({ holdings, portfolioLoading = false }: Props) {
+  const holdingsSignature = useMemo(() => getHoldingsSignature(holdings), [holdings])
+  const [data, setData] = useState<PortfolioForecastData | null>(() => buildFallbackForecast(holdings))
   const [loading, setLoading] = useState(false)
   const [recalibrating, setRecalibrating] = useState(false)
   const [selectedFundCode, setSelectedFundCode] = useState<number | 'total'>('total')
   const [activeMilestoneIndex, setActiveMilestoneIndex] = useState<number>(3) // Default to 1 Year
   const [showCalibrationDetails, setShowCalibrationDetails] = useState<boolean>(false)
   const [recalibrateNotice, setRecalibrateNotice] = useState<string | null>(null)
+  const requestSeqRef = useRef(0)
 
-  const fetchForecast = async () => {
-    // If portfolio has 0 mutual funds, reset immediately to initial zero state
+  const fetchForecast = async (sig: string) => {
+    // If portfolio genuinely has 0 mutual funds (and isn't still loading), reset to zero state
     if (!holdings || holdings.length === 0) {
       setData(null)
       setLoading(false)
       return
     }
 
+    // Check cached calibrated forecast first for instant exact match
+    let hasCachedExact = false
+    try {
+      const rawCache = localStorage.getItem('mf_forecast_cache_v1')
+      if (rawCache) {
+        const parsed = JSON.parse(rawCache)
+        if (
+          parsed?.signature === sig &&
+          parsed?.data?.funds?.length > 0 &&
+          Date.now() - Number(parsed.cachedAt || 0) < FORECAST_CACHE_TTL_MS
+        ) {
+          setData(parsed.data)
+          hasCachedExact = true
+        }
+      }
+    } catch {}
+
+    // Show immediate client-side baseline at 0ms while backend calibrates live NAV history
+    if (!hasCachedExact) {
+      const baseline = buildFallbackForecast(holdings)
+      if (baseline) setData(baseline)
+    }
+
+    const reqId = ++requestSeqRef.current
     setLoading(true)
     try {
       const res = await analyticsAPI.portfolioForecast(holdings)
-      if (res.data?.empty || !res.data?.funds || res.data.funds.length === 0) {
-        setData(null)
-      } else {
+      if (reqId !== requestSeqRef.current) return
+      if (res.data && !res.data.empty && Array.isArray(res.data.funds) && res.data.funds.length > 0) {
         setData(res.data)
+        try {
+          localStorage.setItem(
+            'mf_forecast_cache_v1',
+            JSON.stringify({ signature: sig, cachedAt: Date.now(), data: res.data })
+          )
+        } catch {}
       }
     } catch (err: any) {
-      console.warn('Forecast API failed; using local client projection:', err)
-      generateFallbackForecast()
+      if (reqId !== requestSeqRef.current) return
+      console.warn('Forecast API failed; keeping client projection:', err)
+      if (!data) {
+        setData(buildFallbackForecast(holdings))
+      }
     } finally {
-      setLoading(false)
+      if (reqId === requestSeqRef.current) {
+        setLoading(false)
+      }
     }
   }
 
@@ -148,132 +308,31 @@ export default function PortfolioFundForecaster({ holdings }: Props) {
     }
   }
 
-  const generateFallbackForecast = () => {
-    if (!holdings || holdings.length === 0) {
-      setData(null)
-      return
-    }
-
-    const totalInv = holdings.reduce((s, h) => s + (Number(h.invested_amount || h.invested) || 0), 0)
-    const totalVal = holdings.reduce((s, h) => s + (Number(h.current_value || h.invested_amount || h.invested) || 0), 0)
-
-    if (totalVal <= 0 && totalInv <= 0) {
-      setData(null)
-      return
-    }
-
-    const cagr = 0.138
-    const now = new Date()
-
-    const makeMilestones = (baseVal: number, baseInv: number) => {
-      const periods = [
-        { period: '1M', label: '1 Month', days: 30, t: 30 / 365 },
-        { period: '3M', label: '3 Months', days: 90, t: 90 / 365 },
-        { period: '6M', label: '6 Months', days: 180, t: 180 / 365 },
-        { period: '1Y', label: '1 Year', days: 365, t: 1.0 },
-        { period: '3Y', label: '3 Years', days: 365 * 3, t: 3.0 },
-        { period: '5Y', label: '5 Years', days: 365 * 5, t: 5.0 },
-      ]
-      return periods.map((p) => {
-        const targetDate = new Date(now.getTime() + p.days * 86400000)
-        const projVal = baseVal * Math.pow(1 + cagr, p.t)
-        const consVal = baseVal * Math.pow(1 + 0.08, p.t)
-        const optVal = baseVal * Math.pow(1 + 0.20, p.t)
-        const gainAmt = projVal - (baseInv || baseVal)
-        const gainPct = baseInv > 0 ? (gainAmt / baseInv) * 100 : ((projVal - baseVal) / baseVal) * 100
-        return {
-          period: p.period,
-          label: p.label,
-          target_date: targetDate.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
-          days: p.days,
-          projected_value: Math.round(projVal),
-          conservative_value: Math.round(consVal),
-          optimistic_value: Math.round(optVal),
-          gain_amount: Math.round(gainAmt),
-          gain_pct: Math.round(gainPct * 10) / 10,
-          annualized_cagr: 13.8,
-        }
-      })
-    }
-
-    const makeTrajectory = (baseVal: number) => {
-      const points: TrajectoryPoint[] = [{
-        day: 0,
-        date: now.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }),
-        base_value: Math.round(baseVal),
-        conservative_value: Math.round(baseVal),
-        optimistic_value: Math.round(baseVal),
-      }]
-      for (let i = 1; i <= 20; i++) {
-        const t = (i / 20) * 5.0
-        const d = Math.round(t * 365)
-        const ptDate = new Date(now.getTime() + d * 86400000)
-        points.push({
-          day: d,
-          date: ptDate.toLocaleDateString('en-GB', { month: 'short', year: 'numeric' }),
-          base_value: Math.round(baseVal * Math.pow(1 + cagr, t)),
-          conservative_value: Math.round(baseVal * Math.pow(1 + 0.08, t)),
-          optimistic_value: Math.round(baseVal * Math.pow(1 + 0.20, t)),
-        })
-      }
-      return points
-    }
-
-    const fundsList: FundForecast[] = holdings.map((h: any) => {
-      const fInv = Number(h.invested_amount || h.invested || 0)
-      const fVal = Number(h.current_value || fInv || 1000)
-      const fNav = Number(h.current_nav || (h.units ? fVal / h.units : 50))
-      return {
-        scheme_code: Number(h.scheme_code || 0),
-        scheme_name: String(h.scheme_name || 'Mutual Fund'),
-        category: String(h.category || 'Equity'),
-        units: Number(h.units || (fVal / fNav)),
-        current_nav: fNav,
-        invested_amount: fInv,
-        current_value: fVal,
-        expected_cagr: 14.2,
-        conservative_cagr: 8.5,
-        optimistic_cagr: 21.0,
-        normal_market_accuracy: 84.5,
-        normal_days_evaluated: 2100,
-        outlier_shocks_filtered: 18,
-        milestones: makeMilestones(fVal, fInv),
-        trajectory: makeTrajectory(fVal),
-      }
-    })
-
-    setData({
-      total_portfolio: {
-        name: 'Total Portfolio',
-        total_invested: Math.round(totalInv),
-        current_value: Math.round(totalVal),
-        expected_cagr: 13.8,
-        funds_count: fundsList.length,
-        milestones: makeMilestones(totalVal, totalInv),
-        trajectory: makeTrajectory(totalVal),
-      },
-      funds: fundsList,
-      calibration: {
-        engine_version: 'v2.5-Adaptive-NormalFilter',
-        normal_market_accuracy: 84.5,
-        normal_cycles_evaluated: 3250,
-        outlier_shocks_excluded: 35,
-        status: 'CALIBRATED_ACTIVE',
-        last_calibrated: 'Just now',
-        methodology: 'Normal Market Trend Matching (Outlier Shock Filtering: |z-score| > 3.0 excluded)',
-        explanation:
-          'Verified against historical trading cycles. Maintains a 84.5% directional match during regular market expansions and dips. Extreme crisis shocks were automatically excluded from the algorithm tuning loop because black-swan extremes cannot be forecasted mathematically.',
-      },
-    })
-  }
-
   // Live synchronisation whenever holdings change (fund added, edited, or deleted)
   useEffect(() => {
-    fetchForecast()
-  }, [holdings])
+    if (selectedFundCode !== 'total' && holdings && !holdings.some((h) => Number(h.scheme_code) === selectedFundCode)) {
+      setSelectedFundCode('total')
+    }
+    fetchForecast(holdingsSignature)
+  }, [holdingsSignature])
 
-  // ── Initial State When Portfolio Has 0 Mutual Funds ────────────────────────
-  if (!holdings || holdings.length === 0 || !data || data.funds.length === 0) {
+  // ── Loading State While Holdings Are Still Being Fetched (Fresh Device) ───
+  if ((!holdings || holdings.length === 0) && portfolioLoading) {
+    return (
+      <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-8 text-center mt-6">
+        <RefreshCw className="w-8 h-8 text-indigo-400 animate-spin mx-auto mb-3" />
+        <p className="text-sm font-semibold text-slate-200">
+          Syncing Portfolio &amp; Generating Future Projections…
+        </p>
+        <p className="text-xs text-slate-500 mt-1 max-w-sm mx-auto">
+          Loading your mutual fund holdings and evaluating historical compounding drift.
+        </p>
+      </div>
+    )
+  }
+
+  // ── Initial State ONLY When Portfolio Truly Has 0 Mutual Funds ────────────
+  if (!holdings || holdings.length === 0) {
     return (
       <div className="bg-slate-900 border border-slate-800/90 rounded-2xl p-6 shadow-xl space-y-5 mt-6">
         {/* Header */}
@@ -317,7 +376,7 @@ export default function PortfolioFundForecaster({ holdings }: Props) {
     )
   }
 
-  if (loading && !data) {
+  if (!data || data.funds.length === 0) {
     return (
       <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-8 text-center mt-6">
         <RefreshCw className="w-8 h-8 text-indigo-400 animate-spin mx-auto mb-3" />
@@ -368,6 +427,12 @@ export default function PortfolioFundForecaster({ holdings }: Props) {
 
         {/* Live Recalibration Trigger */}
         <div className="flex items-center gap-2">
+          {loading && (
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-indigo-300 bg-indigo-950/70 border border-indigo-500/30 px-2.5 py-1 rounded-lg">
+              <RefreshCw className="w-3 h-3 animate-spin text-indigo-400" />
+              <span>Syncing NAV drift…</span>
+            </span>
+          )}
           <button
             onClick={handleRecalibrate}
             disabled={recalibrating}

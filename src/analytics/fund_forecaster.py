@@ -19,14 +19,17 @@ Key Capabilities:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import logging
 import math
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 import numpy as np
 import pandas as pd
 
 from src.data.data_manager import data_manager
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 logger = logging.getLogger(__name__)
 
@@ -59,15 +62,44 @@ def _get_historical_cagr_and_vol(
     default_vol = 0.150
 
     try:
-        nav_info = data_manager.get_nav_history(scheme_code)
-        history = nav_info.get("data", [])
-        if not history or len(history) < 60:
-            return default_cagr, default_vol, 82.5, 60, 2
+        # 1. Check local SQLite cache first (instant 0ms lookup if recent history exists)
+        df = pd.DataFrame()
+        try:
+            from src.data.storage import get_nav_history_df
+            cached_df = get_nav_history_df(scheme_code)
+            if not cached_df.empty and len(cached_df) >= 60:
+                latest_ts = cached_df.index[-1]
+                if (pd.Timestamp.now() - latest_ts).days <= 7:
+                    df = cached_df.reset_index().rename(columns={"nav_date": "date"})
+        except Exception:
+            df = pd.DataFrame()
 
-        df = pd.DataFrame(history)
+        # 2. Fetch from network & persist to SQLite cache when local cache is absent/stale
+        if df.empty:
+            nav_info = data_manager.get_nav_history(scheme_code)
+            history = nav_info.get("data", [])
+            if not history or len(history) < 60:
+                return default_cagr, default_vol, 82.5, 60, 2
+
+            try:
+                from src.data.storage import upsert_schemes, bulk_insert_nav_history
+                meta = nav_info.get("meta", {})
+                upsert_schemes([{
+                    "scheme_code": scheme_code,
+                    "scheme_name": meta.get("scheme_name", f"Scheme {scheme_code}"),
+                    "fund_house": meta.get("fund_house", ""),
+                    "scheme_type": meta.get("scheme_type", ""),
+                    "scheme_category": meta.get("scheme_category", ""),
+                }])
+                bulk_insert_nav_history(scheme_code, history)
+            except Exception as cache_err:
+                logger.debug(f"Could not cache NAV history for {scheme_code}: {cache_err}")
+
+            df = pd.DataFrame(history)
+
         df["nav"] = pd.to_numeric(df["nav"], errors="coerce")
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
-        df = df.dropna().sort_values("date").reset_index(drop=True)
+        df = df.dropna(subset=["nav", "date"]).sort_values("date").reset_index(drop=True)
 
         if len(df) < 60:
             return default_cagr, default_vol, 82.5, len(df), 2
@@ -141,7 +173,7 @@ def calculate_fund_forecast(
     conservative_cagr = max(0.05, cagr - (vol * 0.45))
     optimistic_cagr = min(0.28, cagr + (vol * 0.45))
 
-    now = datetime.now()
+    now = datetime.now(IST)
     milestone_specs = [
         {"period": "1M", "days": 30, "years": 30 / 365.25, "label": "1 Month"},
         {"period": "3M", "days": 90, "years": 90 / 365.25, "label": "3 Months"},
@@ -261,7 +293,7 @@ def calculate_portfolio_forecast(holdings: List[Dict[str, Any]]) -> Dict[str, An
                 "normal_cycles_evaluated": 0,
                 "outlier_shocks_excluded": 0,
                 "status": "AWAITING_PORTFOLIO",
-                "last_calibrated": datetime.utcnow().strftime("%d %b %Y, %H:%M UTC"),
+                "last_calibrated": datetime.now(IST).strftime("%d %b %Y, %H:%M IST"),
                 "methodology": "Normal Market Trend Matching (Outlier Shock Filtering: |z-score| > 3.0 excluded)",
                 "explanation": "Add mutual funds to your portfolio to start forecasting future growth.",
             },
@@ -269,11 +301,7 @@ def calculate_portfolio_forecast(holdings: List[Dict[str, Any]]) -> Dict[str, An
             "message": "Add mutual funds to portfolio to start forecasting.",
         }
 
-    fund_forecasts = []
-    total_invested = 0.0
-    total_current_val = 0.0
-
-    for h in holdings:
+    def _prepare_and_forecast(h: Dict[str, Any]) -> tuple[Dict[str, Any], float, float]:
         scheme_code = int(h.get("scheme_code") or 0)
         scheme_name = str(h.get("scheme_name") or "Mutual Fund")
         invested = float(h.get("invested_amount") or h.get("invested") or 0.0)
@@ -298,9 +326,23 @@ def calculate_portfolio_forecast(holdings: List[Dict[str, Any]]) -> Dict[str, An
             current_nav=current_nav,
             category=category,
         )
+        return f_res, invested, current_val
+
+    fund_forecasts = []
+    total_invested = 0.0
+    total_current_val = 0.0
+
+    if len(holdings) == 1:
+        f_res, inv, cur_val = _prepare_and_forecast(holdings[0])
         fund_forecasts.append(f_res)
-        total_invested += invested
-        total_current_val += current_val
+        total_invested += inv
+        total_current_val += cur_val
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(holdings))) as pool:
+            for f_res, inv, cur_val in pool.map(_prepare_and_forecast, holdings):
+                fund_forecasts.append(f_res)
+                total_invested += inv
+                total_current_val += cur_val
 
     # Aggregate Total Portfolio Milestones
     total_milestones = []
@@ -371,7 +413,7 @@ def calculate_portfolio_forecast(holdings: List[Dict[str, Any]]) -> Dict[str, An
         "normal_cycles_evaluated": total_normal_cycles,
         "outlier_shocks_excluded": total_outliers_filtered,
         "status": "CALIBRATED_ACTIVE",
-        "last_calibrated": datetime.now().strftime("%d %b %Y, %H:%M"),
+        "last_calibrated": datetime.now(IST).strftime("%d %b %Y, %H:%M IST"),
         "methodology": "Normal Market Trend Matching (Outlier Shock Filtering: |z-score| > 3.0 excluded)",
         "explanation": (
             f"The forecasting engine is verified against {total_normal_cycles:,} historical trading cycles. "

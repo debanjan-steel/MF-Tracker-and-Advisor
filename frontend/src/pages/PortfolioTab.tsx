@@ -66,7 +66,7 @@ export default function PortfolioTab() {
   const [duds, setDuds] = useState<DudFund[]>([])
   const [taxData, setTaxData] = useState<TaxSummary | null>(null)
   const [xray, setXray] = useState<any>(null)
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
   const [casLoading, setCasLoading] = useState(false)
   const [pan, setPan] = useState('')
   const [showPanInput, setShowPanInput] = useState(false)
@@ -96,41 +96,43 @@ export default function PortfolioTab() {
 
   const loadHoldings = async () => {
     setLoading(true)
-    try {
-      const [h, d, x] = await Promise.allSettled([
-        portfolioAPI.holdings(),
-        analyticsAPI.dudScan(),
-        portfolioAPI.xray([]),
-      ])
-      if (h.status === 'fulfilled') {
-        const fetchedHoldings: Holding[] = h.value.data?.holdings || h.value.data || []
-        if (fetchedHoldings.length > 0) {
-          setHoldings(fetchedHoldings)
-          try {
-            localStorage.setItem(userStorageKey, JSON.stringify(fetchedHoldings))
-          } catch {}
-        } else {
-          // If server returned empty (e.g. fresh ephemeral deploy before cloud sync finished),
-          // check if client has cached holdings and auto-restore to server & cloud
-          try {
-            const cachedRaw = localStorage.getItem(userStorageKey)
-            const cachedHoldings: Holding[] = cachedRaw ? JSON.parse(cachedRaw) : []
-            if (cachedHoldings.length > 0) {
-              setHoldings(cachedHoldings)
-              portfolioAPI.syncBackup(cachedHoldings).catch(() => {})
-            } else {
-              setHoldings([])
-            }
-          } catch {
+    const holdingsPromise = portfolioAPI.holdings().then((res) => {
+      const fetchedHoldings: Holding[] = res.data?.holdings || res.data || []
+      if (fetchedHoldings.length > 0) {
+        setHoldings(fetchedHoldings)
+        try {
+          localStorage.setItem(userStorageKey, JSON.stringify(fetchedHoldings))
+        } catch {}
+      } else {
+        // If server returned empty (e.g. fresh ephemeral deploy before cloud sync finished),
+        // check if client has cached holdings and auto-restore to server & cloud
+        try {
+          const cachedRaw = localStorage.getItem(userStorageKey)
+          const cachedHoldings: Holding[] = cachedRaw ? JSON.parse(cachedRaw) : []
+          if (cachedHoldings.length > 0) {
+            setHoldings(cachedHoldings)
+            portfolioAPI.syncBackup(cachedHoldings).catch(() => {})
+          } else {
             setHoldings([])
           }
+        } catch {
+          setHoldings([])
         }
       }
-      if (d.status === 'fulfilled') setDuds(Array.isArray(d.value.data) ? d.value.data : [d.value.data])
-      if (x.status === 'fulfilled') setXray(x.value.data)
-    } finally {
+      return fetchedHoldings
+    }).finally(() => {
       setLoading(false)
-    }
+    })
+
+    const dudPromise = analyticsAPI.dudScan().then((res) => {
+      setDuds(Array.isArray(res.data) ? res.data : [res.data])
+    }).catch(() => {})
+
+    const xrayPromise = portfolioAPI.xray([]).then((res) => {
+      setXray(res.data)
+    }).catch(() => {})
+
+    await Promise.allSettled([holdingsPromise, dudPromise, xrayPromise])
   }
 
   const handleRefreshNavs = async () => {
@@ -1111,7 +1113,7 @@ export default function PortfolioTab() {
                   onClick={handleDownloadCSV}
                   className="flex items-center justify-center gap-2 btn-secondary w-full mt-2 py-2.5 font-medium"
                 >
-                  <Download className="w-4 h-4 text-indigo-400" /> Download CA-Ready ITR CSV ({taxData.financial_year || 'FY 2026-27'})
+                  <Download className="w-4 h-4 text-indigo-400" /> Download CA-Ready ITR CSV ({taxData.financial_year || (() => { const d = new Date(); const s = d.getMonth() >= 3 ? d.getFullYear() : d.getFullYear() - 1; return `FY ${s}-${String(s + 1).slice(-2)}`; })()})
                 </button>
               </div>
             )}
@@ -1120,7 +1122,7 @@ export default function PortfolioTab() {
       )}
 
       {/* ── Mutual Fund & Portfolio Future Forecaster ── */}
-      <PortfolioFundForecaster holdings={holdings} />
+      <PortfolioFundForecaster holdings={holdings} portfolioLoading={loading} />
 
       {/* ── Macro Stress Tester & Black Swan Simulator ── */}
       <BlackSwanStressTester

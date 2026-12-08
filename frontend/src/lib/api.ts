@@ -257,13 +257,17 @@ export const plannerAPI = {
   },
   sipRecommendation: (monthly: number, code = 122640) =>
     api.get('/planner/sip-recommendation', { params: { monthly_amount: monthly, scheme_code: code } }),
-  taxPack: (lots: any[] = [], redemptions: any[] = []) =>
-    api.post('/planner/tax-pack', {
+  taxPack: (lots: any[] = [], redemptions: any[] = []) => {
+    const now = new Date()
+    const fyStart = now.getMonth() >= 3 ? now.getFullYear() : now.getFullYear() - 1
+    const fyLabel = `${fyStart}-${String(fyStart + 1).slice(-2)}`
+    return api.post('/planner/tax-pack', {
       purchase_lots: lots,
       lots,
       redemptions,
-      financial_year: '2026-27',
-    }),
+      financial_year: fyLabel,
+    })
+  },
   taxPackCSV: () =>
     api.get('/planner/tax-pack?format=csv', { responseType: 'blob' }),
   valueAveraging: (code: number, targetGrowth: number, currentVal: number, baseSip: number) =>

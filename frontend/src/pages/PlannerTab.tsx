@@ -68,11 +68,108 @@ function getFYSchedule(date = new Date()) {
     m++
   }
 
+  if (remainingInFY.length === 0) {
+    remainingInFY.push({ name: 'Mar', year: fyEndYear, label: `Mar ${fyEndYear}` })
+  }
+
   return {
     fyLabel,
     nextFyLabel,
     monthsRemainingInFY: Math.max(1, remainingInFY.length),
     remainingInFY,
+  }
+}
+
+interface DynamicMonthSlot {
+  month: number // 1..12
+  year: number
+  short: string
+  full: string
+  label: string
+  fullLabel: string
+}
+
+function buildDynamicPlanCalendar(now = new Date()) {
+  const shortNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+  const fullNames = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December']
+
+  const curMonth = now.getMonth() + 1 // 1..12
+  const curYear = now.getFullYear()
+  const curDay = now.getDate()
+
+  const fyStartYear = curMonth <= 3 ? curYear - 1 : curYear
+  const fyEndYear = fyStartYear + 1
+  const fyLabel = `FY ${fyStartYear}-${String(fyEndYear).slice(-2)}`
+
+  // Remaining months in current Indian FY starting from the CURRENT month (never past months)
+  const remainingMonths: DynamicMonthSlot[] = []
+  let m = curMonth
+  let y = curYear
+  while (y < fyEndYear || (y === fyEndYear && m <= 3)) {
+    remainingMonths.push({
+      month: m,
+      year: y,
+      short: shortNames[m - 1],
+      full: fullNames[m - 1],
+      label: `${shortNames[m - 1]} ${y}`,
+      fullLabel: `${fullNames[m - 1]} ${y}`,
+    })
+    m += 1
+    if (m > 12) {
+      m = 1
+      y += 1
+    }
+  }
+
+  const m0 = remainingMonths[0]
+  const nextCalMonth = m0.month === 12 ? 1 : m0.month + 1
+  const nextCalYear = m0.month === 12 ? m0.year + 1 : m0.year
+  const nextCalSlot: DynamicMonthSlot = {
+    month: nextCalMonth,
+    year: nextCalYear,
+    short: shortNames[nextCalMonth - 1],
+    full: fullNames[nextCalMonth - 1],
+    label: `${shortNames[nextCalMonth - 1]} ${nextCalYear}`,
+    fullLabel: `${fullNames[nextCalMonth - 1]} ${nextCalYear}`,
+  }
+
+  const crudeRange =
+    m0.year === nextCalSlot.year
+      ? `Ongoing (${m0.short}–${nextCalSlot.short} ${m0.year})`
+      : `Ongoing (${m0.label}–${nextCalSlot.label})`
+
+  // Next upcoming RBI MPC bi-monthly policy meeting (Feb, Apr, Jun, Aug, Oct, Dec around 6th)
+  const mpcMonths = [2, 4, 6, 8, 10, 12]
+  let mpcYear = curYear
+  let mpcMonth = mpcMonths.find((mm) => mm > curMonth || (mm === curMonth && curDay <= 6))
+  if (!mpcMonth) {
+    mpcMonth = 2
+    mpcYear = curYear + 1
+  }
+  const nextMpcDate = `${mpcYear}-${String(mpcMonth).padStart(2, '0')}-06`
+
+  const budgetPassed = curYear > fyEndYear || (curYear === fyEndYear && (curMonth > 2 || (curMonth === 2 && curDay > 1)))
+  const budgetCatalyst = !budgetPassed
+    ? {
+        event: `Union Budget ${fyEndYear} Pre-Announcement Volatility`,
+        date: `${fyEndYear}-02-01`,
+        impact: 'Historically drives institutional sector rotation and a ±5% small/mid-cap consolidation.',
+        action: 'Execute the Nippon India Small Cap dip entry prior to budget run-up.',
+      }
+    : {
+        event: `${fyLabel} Year-End Institutional Rebalancing & Tax Flows`,
+        date: `${fyEndYear}-03-15`,
+        impact: 'Quarter-end institutional rebalancing and ELSS/tax-saving inflows often trigger short-term mid/small-cap swings.',
+        action: 'Complete remaining equity tranches ahead of March 31 FY close.',
+      }
+
+  return {
+    fyLabel,
+    fyEndYear,
+    remainingMonths,
+    crudeRange,
+    nextMpcDate,
+    budgetCatalyst,
   }
 }
 
@@ -88,6 +185,213 @@ function generateTacticalPlanLocal(
   strategyMode: 'tactical' | 'strict_equity' = 'strict_equity'
 ): TacticalPlan {
   const capital = Math.max(1000, capitalInput || 100000)
+  const cal = buildDynamicPlanCalendar()
+  const months = cal.remainingMonths
+  const nMonths = months.length
+  const m1 = months[0]
+  const m2 = months[1] ?? months[0]
+  const m3 = months[2] ?? m2
+  const m4 = months[3] ?? m3
+  const mFinal = months[nMonths - 1]
+
+  // Determine dip month & second midcap tranche month based on remaining FY months
+  const dipSlot = nMonths >= 5 ? m3 : m2
+  const midSecondSlot = nMonths >= 5 ? m4 : nMonths === 4 ? m3 : mFinal
+  const dipLeadStart = nMonths >= 5 ? m2 : m1
+  const predictedDipWindow = nMonths === 1 ? m1.fullLabel : `${dipLeadStart.fullLabel} – ${dipSlot.fullLabel}`
+
+  const largeActionTiming =
+    nMonths === 1
+      ? `Deploy 100% Now in ${m1.label} (Final FY month)`
+      : `Deploy 50% Now (${m1.label}), 50% in ${dipSlot.label}`
+  const midActionTiming =
+    nMonths === 1
+      ? `Deploy in 2 Weekly Tranches within ${m1.label}`
+      : `Deploy in 2 Tranches: 50% in ${m1.label}, 50% in ${midSecondSlot.label}`
+  const smallActionTiming =
+    nMonths === 1
+      ? `⚠️ Stagger Entry — Deploy across 2 weekly tranches in ${m1.label} before Mar 31`
+      : `⚠️ DO NOT BUY ALL TODAY — Trigger in ${dipSlot.label} upon Dip`
+
+  const buildDynamicRoadmap = (
+    largeAmt: number,
+    midAmt: number,
+    smallAmt: number,
+    isTactical: boolean
+  ) => {
+    const tranche1Deployed = Math.round(largeAmt / 2 + midAmt / 2)
+    const remainingPool = Math.round(capital - tranche1Deployed)
+    const dipDeployed = Math.round(smallAmt + largeAmt / 2)
+    const midSecondDeployed = Math.round(midAmt / 2)
+
+    if (nMonths === 1) {
+      return [
+        {
+          month: `${m1.label} (Week 1 — Immediate Anchor)`,
+          action: isTactical
+            ? `Deploy ₹${fmtINR(largeAmt / 2)} in Parag Parikh Flexi Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Park remaining ₹${fmtINR(remainingPool)} in ICICI Liquid Fund.`
+            : `Deploy Tranche 1: ₹${fmtINR(largeAmt / 2)} in Nippon India Large Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Keep remaining balance ready in bank.`,
+          deployed_equity: tranche1Deployed,
+          parked_liquid: isTactical ? remainingPool : 0,
+          status: 'IMMEDIATE_ACTION',
+        },
+        {
+          month: `${m1.label} (Weeks 2–4 — ⚡ Dip & FY Settlement)`,
+          action: isTactical
+            ? `Sweep ₹${fmtINR(smallAmt)} into Nippon India Small Cap + ₹${fmtINR(largeAmt / 2)} into Parag Parikh + ₹${fmtINR(midAmt / 2)} into Motilal Oswal Midcap before March 31.`
+            : `Deploy full ₹${fmtINR(smallAmt)} into Nippon India Small Cap + remaining ₹${fmtINR(largeAmt / 2)} Large Cap + ₹${fmtINR(midAmt / 2)} Midcap before March 31!`,
+          deployed_equity: Math.round(dipDeployed + midSecondDeployed),
+          parked_liquid: 0,
+          status: 'FY_COMPLETE',
+        },
+      ]
+    }
+
+    if (nMonths === 2) {
+      return [
+        {
+          month: `${m1.label} (Month 1 — Immediate)`,
+          action: isTactical
+            ? `Deploy ₹${fmtINR(largeAmt / 2)} in Parag Parikh Flexi Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Park remaining ₹${fmtINR(remainingPool)} in ICICI Liquid Fund.`
+            : `Deploy Tranche 1: ₹${fmtINR(largeAmt / 2)} in Nippon India Large Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Keep remaining balance in bank.`,
+          deployed_equity: tranche1Deployed,
+          parked_liquid: isTactical ? remainingPool : 0,
+          status: 'IMMEDIATE_ACTION',
+        },
+        {
+          month: `${m2.label} (Month 2 — ⚡ Dip Trigger & FY Settlement)`,
+          action: isTactical
+            ? `Sweep ₹${fmtINR(smallAmt)} into Nippon India Small Cap on dip + ₹${fmtINR(largeAmt / 2)} Parag Parikh + ₹${fmtINR(midAmt / 2)} Motilal Oswal Midcap. 100% deployed before March 31!`
+            : `Deploy ₹${fmtINR(smallAmt)} into Nippon India Small Cap on dip + Tranche 2 Large Cap (₹${fmtINR(largeAmt / 2)}) + Tranche 2 Midcap (₹${fmtINR(midAmt / 2)}) before March 31!`,
+          deployed_equity: Math.round(dipDeployed + midSecondDeployed),
+          parked_liquid: 0,
+          status: 'FY_COMPLETE',
+        },
+      ]
+    }
+
+    if (nMonths === 3) {
+      return [
+        {
+          month: `${m1.label} (Month 1 — Immediate)`,
+          action: isTactical
+            ? `Deploy ₹${fmtINR(largeAmt / 2)} in Parag Parikh Flexi Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Park remaining ₹${fmtINR(remainingPool)} in ICICI Liquid Fund.`
+            : `Deploy Tranche 1: ₹${fmtINR(largeAmt / 2)} in Nippon India Large Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Keep remaining balance in bank.`,
+          deployed_equity: tranche1Deployed,
+          parked_liquid: isTactical ? remainingPool : 0,
+          status: 'IMMEDIATE_ACTION',
+        },
+        {
+          month: `${m2.label} (Month 2 — ⚡ Dip Trigger Window)`,
+          action: isTactical
+            ? `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹${fmtINR(smallAmt)} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹${fmtINR(largeAmt / 2)}).`
+            : `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹${fmtINR(smallAmt)} into Nippon India Small Cap + Tranche 2 of Large Cap (₹${fmtINR(largeAmt / 2)}).`,
+          deployed_equity: dipDeployed,
+          parked_liquid: isTactical ? midSecondDeployed : 0,
+          status: 'TACTICAL_BUY_DIP',
+        },
+        {
+          month: `${m3.label} (Month 3 — Final Tranche & FY Settlement)`,
+          action: isTactical
+            ? `Deploy remaining ₹${fmtINR(midAmt / 2)} from Liquid → Motilal Oswal Midcap. 100% of your ₹${fmtINR(capital)} is deployed before March 31!`
+            : `Deploy remaining ₹${fmtINR(midAmt / 2)} into Motilal Oswal Midcap. 100% of your ₹${fmtINR(capital)} is fully deployed before March 31!`,
+          deployed_equity: midSecondDeployed,
+          parked_liquid: 0,
+          status: 'FY_COMPLETE',
+        },
+      ]
+    }
+
+    if (nMonths === 4) {
+      return [
+        {
+          month: `${m1.label} (Month 1 — Immediate)`,
+          action: isTactical
+            ? `Deploy ₹${fmtINR(largeAmt / 2)} in Parag Parikh Flexi Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Park remaining ₹${fmtINR(remainingPool)} in ICICI Liquid Fund.`
+            : `Deploy Tranche 1: ₹${fmtINR(largeAmt / 2)} in Nippon India Large Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Keep remaining balance in bank.`,
+          deployed_equity: tranche1Deployed,
+          parked_liquid: isTactical ? remainingPool : 0,
+          status: 'IMMEDIATE_ACTION',
+        },
+        {
+          month: `${m2.label} (Month 2 — ⚡ Dip Trigger Window)`,
+          action: isTactical
+            ? `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹${fmtINR(smallAmt)} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹${fmtINR(largeAmt / 2)}).`
+            : `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹${fmtINR(smallAmt)} directly into Nippon India Small Cap. Deploy Tranche 2 of Large Cap (₹${fmtINR(largeAmt / 2)}).`,
+          deployed_equity: dipDeployed,
+          parked_liquid: isTactical ? midSecondDeployed : 0,
+          status: 'TACTICAL_BUY_DIP',
+        },
+        {
+          month: `${m3.label} (Month 3 — ${m3.short === 'Feb' ? 'Budget Rebalance' : 'Earnings Rebalance'})`,
+          action: isTactical
+            ? `Post-Union Budget & policy clarity: Deploy remaining ₹${fmtINR(midAmt / 2)} from Liquid → Motilal Oswal Midcap.`
+            : `Post-Union Budget clarity: Deploy remaining ₹${fmtINR(midAmt / 2)} into Motilal Oswal Midcap.`,
+          deployed_equity: midSecondDeployed,
+          parked_liquid: 0,
+          status: 'FINAL_TRANCHE',
+        },
+        {
+          month: `${m4.label} (Month 4 — FY Settlement)`,
+          action: isTactical
+            ? `100% of your ₹${fmtINR(capital)} is fully deployed before March 31 with zero tax lag and optimal entry prices!`
+            : `100% of your ₹${fmtINR(capital)} is fully deployed into pure equities (Large, Mid & Small Cap) before March 31!`,
+          deployed_equity: capital,
+          parked_liquid: 0,
+          status: 'FY_COMPLETE',
+        },
+      ]
+    }
+
+    // nMonths >= 5 (Apr–Nov)
+    return [
+      {
+        month: `${m1.label} (Month 1 — Immediate)`,
+        action: isTactical
+          ? `Deploy ₹${fmtINR(largeAmt / 2)} in Parag Parikh Flexi Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Park remaining ₹${fmtINR(remainingPool)} in ICICI Liquid Fund.`
+          : `Deploy Tranche 1: ₹${fmtINR(largeAmt / 2)} in Nippon India Large Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Keep remaining balance in bank.`,
+        deployed_equity: tranche1Deployed,
+        parked_liquid: isTactical ? remainingPool : 0,
+        status: 'IMMEDIATE_ACTION',
+      },
+      {
+        month: `${m2.label} (Month 2 — Event Watch)`,
+        action: isTactical
+          ? 'Macro & RBI policy watch. Hold liquid reserve earning ~6.8% p.a. Monitor Small-Cap valuation cooldown.'
+          : 'Macro & policy watch. Hold remaining capital in bank. Monitor Small-Cap valuation cooldown.',
+        deployed_equity: 0,
+        parked_liquid: isTactical ? remainingPool : 0,
+        status: 'HOLD_AND_EARN',
+      },
+      {
+        month: `${m3.label} (Month 3 — ⚡ Dip Trigger Window)`,
+        action: isTactical
+          ? `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹${fmtINR(smallAmt)} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹${fmtINR(largeAmt / 2)}).`
+          : `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹${fmtINR(smallAmt)} directly into Nippon India Small Cap. Deploy Tranche 2 of Large Cap (₹${fmtINR(largeAmt / 2)}).`,
+        deployed_equity: dipDeployed,
+        parked_liquid: isTactical ? midSecondDeployed : 0,
+        status: 'TACTICAL_BUY_DIP',
+      },
+      {
+        month: `${m4.label} (Month 4 — ${m4.short === 'Feb' ? 'Budget Rebalance' : 'Macro Rebalance'})`,
+        action: isTactical
+          ? `Rebalance tranche: Deploy remaining ₹${fmtINR(midAmt / 2)} from Liquid → Motilal Oswal Midcap.`
+          : `Rebalance tranche: Deploy remaining ₹${fmtINR(midAmt / 2)} into Motilal Oswal Midcap.`,
+        deployed_equity: midSecondDeployed,
+        parked_liquid: 0,
+        status: 'FINAL_TRANCHE',
+      },
+      {
+        month: `${mFinal.label} (Month ${nMonths} — FY Settlement)`,
+        action: isTactical
+          ? `100% of your ₹${fmtINR(capital)} is fully deployed before March 31 with zero tax lag and optimal entry prices!`
+          : `100% of your ₹${fmtINR(capital)} is fully deployed into pure equities (Large, Mid & Small Cap) before March 31!`,
+        deployed_equity: capital,
+        parked_liquid: 0,
+        status: 'FY_COMPLETE',
+      },
+    ]
+  }
 
   // ── Mode 1: Strict Pure Equity (Large / Mid / Small only — No Liquid, No Flexi) ──
   if (strategyMode === 'strict_equity') {
@@ -118,7 +422,7 @@ function generateTacticalPlanLocal(
       posture,
       timing_score: timingScore,
       danger_score: dangerScore,
-      forecast_summary: `100% Pure Equity Plan (Large, Mid & Small Cap only). Market posture is ${posture} (Score: ${timingScore}/100). Deploy Large Cap anchor now, stagger Mid Cap, and reserve Small Cap capital for the predicted Jan pullback.`,
+      forecast_summary: `100% Pure Equity Plan (Large, Mid & Small Cap only). Market posture is ${posture} (Score: ${timingScore}/100). Deploy Large Cap anchor now (${m1.label}), stagger Mid Cap, and reserve Small Cap capital for the predicted ${dipSlot.short} pullback.`,
       category_allocations: [
         {
           category: 'Large Cap',
@@ -150,7 +454,7 @@ function generateTacticalPlanLocal(
           temperature_label: 'OVERHEATED',
           temperature_emoji: '🌋',
           valuation_status: 'Overheated (Historical P/E 82nd percentile)',
-          rationale: 'High correction vulnerability. Model predicts a 4–6% mean-reversion dip in 60 days.',
+          rationale: 'High correction vulnerability. Model predicts a 4–6% mean-reversion dip.',
           color: 'text-orange-400 bg-orange-900/20 border-orange-700',
         },
       ],
@@ -165,7 +469,7 @@ function generateTacticalPlanLocal(
           max_drawdown: -15.8,
           allocation_pct: largePct,
           allocation_amount: largeAmt,
-          action_timing: 'Deploy 50% Now (Month 1), 50% in Month 3',
+          action_timing: largeActionTiming,
           timing_rationale: 'Superior pure large-cap alpha and bluechip governance. Direct equity compounder.',
           is_dip_trigger: false,
         },
@@ -179,7 +483,7 @@ function generateTacticalPlanLocal(
           max_drawdown: -18.5,
           allocation_pct: midPct,
           allocation_amount: midAmt,
-          action_timing: 'Deploy in 2 Tranches: 50% in Month 1, 50% in Month 4',
+          action_timing: midActionTiming,
           timing_rationale: 'High earnings quality. Phased tranches prevent top-of-cycle risk.',
           is_dip_trigger: false,
         },
@@ -193,70 +497,29 @@ function generateTacticalPlanLocal(
           max_drawdown: -22.1,
           allocation_pct: smallPct,
           allocation_amount: smallAmt,
-          action_timing: '⚠️ DO NOT BUY ALL TODAY — Trigger in Month 3 upon Dip',
-          timing_rationale: `Category is running hot (78/100). Model forecasts a 4–6% pullback window. Keep ₹${fmtINR(smallAmt)} in bank ready to deploy on dip alert in Month 3!`,
+          action_timing: smallActionTiming,
+          timing_rationale: `Category is running hot (78/100). Model forecasts a 4–6% pullback window. Keep ₹${fmtINR(smallAmt)} in bank ready to deploy on dip alert in ${dipSlot.label}!`,
           is_dip_trigger: true,
           predicted_dip_pct: 5.2,
-          predicted_dip_window: 'December 2026 – January 2027',
+          predicted_dip_window: predictedDipWindow,
         },
       ],
       macro_catalysts: [
         {
           event: 'Brent Crude Volatility & Currency Pressure',
-          date: 'Ongoing (Nov–Dec 2026)',
+          date: cal.crudeRange,
           impact: 'Crude above $82 exerts pressure on Indian high-beta small caps. Historically triggers 4–7% pullbacks.',
           action: 'Stagger small-cap tranches rather than deploying lump sum.',
         },
         {
           event: 'RBI Monetary Policy Committee (MPC)',
-          date: '2026-12-04',
+          date: cal.nextMpcDate,
           impact: 'Rate stance guidance. Policy stability favors large-cap earnings visibility.',
           action: 'Large cap core holdings benefit from policy clarity.',
         },
-        {
-          event: 'Union Budget 2027 Pre-Announcement Volatility',
-          date: '2027-02-01',
-          impact: 'Historically drives institutional sector rotation and a ±5% small/mid-cap consolidation.',
-          action: 'Execute the Nippon India Small Cap dip entry prior to budget run-up.',
-        },
+        cal.budgetCatalyst,
       ],
-      execution_roadmap: [
-        {
-          month: 'Nov 2026 (Month 1 — Immediate)',
-          action: `Deploy Tranche 1: ₹${fmtINR(largeAmt / 2)} in Nippon India Large Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Keep remaining balance in bank.`,
-          deployed_equity: Math.round(largeAmt / 2 + midAmt / 2),
-          parked_liquid: 0,
-          status: 'IMMEDIATE_ACTION',
-        },
-        {
-          month: 'Dec 2026 (Month 2 — Event Watch)',
-          action: 'RBI MPC rate decision. Hold remaining capital in bank. Monitor Small-Cap valuation cooldown.',
-          deployed_equity: 0,
-          parked_liquid: 0,
-          status: 'HOLD_AND_EARN',
-        },
-        {
-          month: 'Jan 2027 (Month 3 — ⚡ Dip Trigger Window)',
-          action: `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Deploy full ₹${fmtINR(smallAmt)} directly into Nippon India Small Cap. Deploy Tranche 2 of Large Cap (₹${fmtINR(largeAmt / 2)}).`,
-          deployed_equity: Math.round(smallAmt + largeAmt / 2),
-          parked_liquid: 0,
-          status: 'TACTICAL_BUY_DIP',
-        },
-        {
-          month: 'Feb 2027 (Month 4 — Budget Rebalance)',
-          action: `Post-Union Budget clarity: Deploy remaining ₹${fmtINR(midAmt / 2)} into Motilal Oswal Midcap.`,
-          deployed_equity: Math.round(midAmt / 2),
-          parked_liquid: 0,
-          status: 'FINAL_TRANCHE',
-        },
-        {
-          month: 'Mar 2027 (Month 5 — FY Settlement)',
-          action: `100% of your ₹${fmtINR(capital)} is fully deployed into pure equities (Large, Mid & Small Cap) before March 31!`,
-          deployed_equity: capital,
-          parked_liquid: 0,
-          status: 'FY_COMPLETE',
-        },
-      ],
+      execution_roadmap: buildDynamicRoadmap(largeAmt, midAmt, smallAmt, false),
     }
   }
 
@@ -294,7 +557,7 @@ function generateTacticalPlanLocal(
     posture,
     timing_score: timingScore,
     danger_score: dangerScore,
-    forecast_summary: `Market posture is ${posture} (Score: ${timingScore}/100). Do NOT invest blindly today or do a mechanical equal SIP. Deploy Large/Flexi Cap now, hold small caps in Liquid Fund (~6.8% yield) to capture the predicted 4–6% dip in Jan.`,
+    forecast_summary: `Market posture is ${posture} (Score: ${timingScore}/100). Deploy Large/Flexi Cap now (${m1.label}), hold small caps in Liquid Fund (~6.8% yield) to capture the predicted 4–6% dip in ${dipSlot.short}.`,
     category_allocations: [
       {
         category: 'Large & Flexi Cap',
@@ -326,7 +589,7 @@ function generateTacticalPlanLocal(
         temperature_label: 'OVERHEATED',
         temperature_emoji: '🌋',
         valuation_status: 'Overheated (Historical P/E 82nd percentile)',
-        rationale: 'High correction vulnerability. Model predicts a 4–6% mean-reversion dip in 60 days.',
+        rationale: 'High correction vulnerability. Model predicts a 4–6% mean-reversion dip.',
         color: 'text-orange-400 bg-orange-900/20 border-orange-700',
       },
       {
@@ -352,7 +615,7 @@ function generateTacticalPlanLocal(
         max_drawdown: -14.2,
         allocation_pct: largePct,
         allocation_amount: largeAmt,
-        action_timing: 'Deploy 50% Now (Month 1), 50% in Month 3',
+        action_timing: largeActionTiming,
         timing_rationale: 'Superior downside protection (only -14.2% max drawdown) and global equity hedge. Safe compounder.',
         is_dip_trigger: false,
       },
@@ -366,7 +629,7 @@ function generateTacticalPlanLocal(
         max_drawdown: -18.5,
         allocation_pct: midPct,
         allocation_amount: midAmt,
-        action_timing: 'Deploy in 2 Tranches: 50% in Month 1, 50% in Month 4',
+        action_timing: midActionTiming,
         timing_rationale: 'High earnings quality. Phased entry protects against mid-cap profit-taking cycles.',
         is_dip_trigger: false,
       },
@@ -380,11 +643,11 @@ function generateTacticalPlanLocal(
         max_drawdown: -22.1,
         allocation_pct: smallPct,
         allocation_amount: smallAmt,
-        action_timing: '⚠️ DO NOT BUY TODAY — Trigger in Month 3 upon 4–6% Dip',
-        timing_rationale: `Category is running hot (78/100). Model forecasts a 4–6% correction window post-RBI / pre-budget. Park ₹${fmtINR(smallAmt)} in Liquid fund now, deploy on dip alert!`,
+        action_timing: smallActionTiming,
+        timing_rationale: `Category is running hot (78/100). Model forecasts a 4–6% correction window. Park ₹${fmtINR(smallAmt)} in Liquid fund now, deploy on dip alert in ${dipSlot.label}!`,
         is_dip_trigger: true,
         predicted_dip_pct: 5.2,
-        predicted_dip_window: 'December 2026 – January 2027',
+        predicted_dip_window: predictedDipWindow,
       },
       {
         category: 'Liquid Reserve',
@@ -404,60 +667,24 @@ function generateTacticalPlanLocal(
     macro_catalysts: [
       {
         event: 'Brent Crude Volatility & Currency Pressure',
-        date: 'Ongoing (Nov–Dec 2026)',
+        date: cal.crudeRange,
         impact: 'Crude above $82 exerts pressure on Indian high-beta small caps. Historically triggers 4–7% pullbacks.',
         action: 'Hold small cap funds in dry powder liquid reserve.',
       },
       {
         event: 'RBI Monetary Policy Committee (MPC)',
-        date: '2026-12-04',
+        date: cal.nextMpcDate,
         impact: 'Rate stance guidance. Policy stability favors large & flexi-cap earnings visibility.',
         action: 'Large & Flexi cap tranches benefit from policy clarity.',
       },
       {
-        event: 'Union Budget 2027 Pre-Announcement Volatility',
-        date: '2027-02-01',
-        impact: 'Historically drives institutional sector rotation and a ±5% small/mid-cap consolidation.',
-        action: 'Execute the Nippon India Small Cap dip entry prior to budget run-up.',
+        ...cal.budgetCatalyst,
+        action: !cal.budgetCatalyst.event.includes('Tax Flows')
+          ? 'Execute the Nippon India Small Cap dip entry prior to budget run-up.'
+          : cal.budgetCatalyst.action,
       },
     ],
-    execution_roadmap: [
-      {
-        month: 'Nov 2026 (Month 1 — Immediate)',
-        action: `Deploy ₹${fmtINR(largeAmt / 2)} in Parag Parikh Flexi Cap + ₹${fmtINR(midAmt / 2)} in Motilal Oswal Midcap. Park remaining ₹${fmtINR(capital - (largeAmt / 2 + midAmt / 2))} in ICICI Liquid Fund.`,
-        deployed_equity: Math.round(largeAmt / 2 + midAmt / 2),
-        parked_liquid: Math.round(capital - (largeAmt / 2 + midAmt / 2)),
-        status: 'IMMEDIATE_ACTION',
-      },
-      {
-        month: 'Dec 2026 (Month 2 — Event Watch)',
-        action: 'RBI MPC rate decision. Hold liquid reserve earning ~6.8% p.a. Monitor Small-Cap valuation cooldown.',
-        deployed_equity: 0,
-        parked_liquid: Math.round(capital - (largeAmt / 2 + midAmt / 2)),
-        status: 'HOLD_AND_EARN',
-      },
-      {
-        month: 'Jan 2027 (Month 3 — ⚡ Dip Trigger Window)',
-        action: `Tactical Trigger: Nippon India Small Cap expected dip (-4% to -6%). Sweep ₹${fmtINR(smallAmt)} from Liquid → Nippon India Small Cap. Deploy Tranche 2 of Parag Parikh (₹${fmtINR(largeAmt / 2)}).`,
-        deployed_equity: Math.round(smallAmt + largeAmt / 2),
-        parked_liquid: Math.round(midAmt / 2),
-        status: 'TACTICAL_BUY_DIP',
-      },
-      {
-        month: 'Feb 2027 (Month 4 — Budget Rebalance)',
-        action: `Post-Union Budget clarity: Deploy remaining ₹${fmtINR(midAmt / 2)} from Liquid → Motilal Oswal Midcap.`,
-        deployed_equity: Math.round(midAmt / 2),
-        parked_liquid: 0,
-        status: 'FINAL_TRANCHE',
-      },
-      {
-        month: 'Mar 2027 (Month 5 — FY Settlement)',
-        action: `100% of your ₹${fmtINR(capital)} is fully deployed before March 31 with zero tax lag and optimal entry prices!`,
-        deployed_equity: capital,
-        parked_liquid: 0,
-        status: 'FY_COMPLETE',
-      },
-    ],
+    execution_roadmap: buildDynamicRoadmap(largeAmt, midAmt, smallAmt, true),
   }
 }
 

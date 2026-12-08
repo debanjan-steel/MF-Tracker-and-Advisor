@@ -5,6 +5,8 @@ All data access in the application should go through this manager.
 """
 
 import logging
+import threading
+import time
 from typing import Optional
 
 from src.data.mfapi_client import (
@@ -35,6 +37,10 @@ class DataManager:
 
     def __init__(self):
         self._amfi_cache: Optional[dict] = None  # In-memory cache for today's AMFI feed
+        self._amfi_cache_ts: float = 0.0
+        self._amfi_lock = threading.Lock()
+        self._latest_nav_cache: dict[int, tuple[float, dict]] = {}
+        self._nav_cache_lock = threading.Lock()
         self._scheme_master_cache: Optional[list[dict]] = None
 
     # ------------------------------------------------------------------
@@ -42,11 +48,18 @@ class DataManager:
     # ------------------------------------------------------------------
 
     def _get_amfi_feed(self, force_refresh: bool = False) -> dict:
-        """Return cached AMFI NAVAll.txt or fetch fresh if needed."""
-        if self._amfi_cache is None or force_refresh:
+        """Return cached AMFI NAVAll.txt (4h TTL, thread-safe) or fetch fresh if needed."""
+        now = time.time()
+        if not force_refresh and self._amfi_cache is not None and (now - self._amfi_cache_ts) < 14400:
+            return self._amfi_cache
+        with self._amfi_lock:
+            now = time.time()
+            if not force_refresh and self._amfi_cache is not None and (now - self._amfi_cache_ts) < 14400:
+                return self._amfi_cache
             logger.info("[DataManager] Fetching fresh AMFI NAVAll.txt feed.")
             self._amfi_cache = fetch_and_parse_nav_all()
-        return self._amfi_cache
+            self._amfi_cache_ts = time.time()
+            return self._amfi_cache
 
     # ------------------------------------------------------------------
     # Scheme Search — Smart token-based fuzzy matching
@@ -156,22 +169,25 @@ class DataManager:
         try:
             result = fetch_full_nav_history(scheme_code)
             normalised = self._normalise_mfapi_history(result, scheme_code)
-            # Cross-verify latest NAV
+            # Cross-verify latest NAV (best-effort; AMFI slowness must not discard MFAPI history)
             if normalised["data"]:
                 latest = normalised["data"][0]
-                verification = verify_nav(
-                    scheme_code=scheme_code,
-                    mfapi_nav=latest["nav"],
-                    mfapi_date=latest["date"],
-                    amfi_nav_lookup=self._get_amfi_feed(),
-                )
-                if verification["flag"]:
-                    logger.warning(
-                        f"[DataManager] NAV discrepancy detected for {scheme_code}. "
-                        f"Correcting latest NAV from {latest['nav']} to {verification['authoritative_nav']}."
+                try:
+                    verification = verify_nav(
+                        scheme_code=scheme_code,
+                        mfapi_nav=latest["nav"],
+                        mfapi_date=latest["date"],
+                        amfi_nav_lookup=self._get_amfi_feed(),
                     )
-                    normalised["data"][0]["nav"] = verification["authoritative_nav"]
-                    normalised["data"][0]["nav_verified"] = True
+                    if verification["flag"]:
+                        logger.warning(
+                            f"[DataManager] NAV discrepancy detected for {scheme_code}. "
+                            f"Correcting latest NAV from {latest['nav']} to {verification['authoritative_nav']}."
+                        )
+                        normalised["data"][0]["nav"] = verification["authoritative_nav"]
+                        normalised["data"][0]["nav_verified"] = True
+                except Exception as verify_err:
+                    logger.warning(f"[DataManager] AMFI cross-verify skipped for {scheme_code}: {verify_err}")
             normalised["source"] = "MFAPI"
             return normalised
 
@@ -215,9 +231,15 @@ class DataManager:
 
     def get_latest_nav(self, scheme_code: int) -> dict:
         """
-        Get only the latest NAV for a scheme (fast, single record).
-        Always cross-verifies against AMFI.
+        Get only the latest NAV for a scheme (fast, single record with 10m cache).
+        Cross-verifies against AMFI best-effort.
         """
+        now = time.time()
+        with self._nav_cache_lock:
+            cached = self._latest_nav_cache.get(scheme_code)
+            if cached and (now - cached[0]) < 600:
+                return dict(cached[1])
+
         try:
             result = fetch_scheme_metadata(scheme_code)
             if not result.get("data"):
@@ -225,27 +247,44 @@ class DataManager:
             latest = result["data"][0]
             mfapi_nav = float(latest["nav"])
             mfapi_date = self._convert_date(latest["date"])
-            verification = verify_nav(
-                scheme_code=scheme_code,
-                mfapi_nav=mfapi_nav,
-                mfapi_date=mfapi_date,
-                amfi_nav_lookup=self._get_amfi_feed(),
-            )
-            return {
+            auth_nav = mfapi_nav
+            verified_date = mfapi_date
+            source = "MFAPI"
+            verification = None
+            try:
+                verification = verify_nav(
+                    scheme_code=scheme_code,
+                    mfapi_nav=mfapi_nav,
+                    mfapi_date=mfapi_date,
+                    amfi_nav_lookup=self._get_amfi_feed(),
+                )
+                auth_nav = verification["authoritative_nav"]
+                verified_date = verification["verified_date"]
+                source = "MFAPI+AMFI_VERIFIED"
+            except Exception as verify_err:
+                logger.warning(f"[DataManager] AMFI verification skipped for {scheme_code}: {verify_err}")
+
+            payload = {
                 "scheme_code": scheme_code,
                 "scheme_name": result.get("meta", {}).get("scheme_name", ""),
-                "nav": verification["authoritative_nav"],
-                "date": verification["verified_date"],
-                "source": "MFAPI+AMFI_VERIFIED",
+                "nav": auth_nav,
+                "date": verified_date,
+                "source": source,
                 "verification": verification,
             }
+            with self._nav_cache_lock:
+                self._latest_nav_cache[scheme_code] = (time.time(), payload)
+            return dict(payload)
         except Exception as e:
             logger.warning(f"[DataManager] get_latest_nav MFAPI failed ({e}). Falling back to AMFI.")
             amfi_feed = self._get_amfi_feed()
             record = get_latest_nav(scheme_code, amfi_feed)
             if not record:
                 raise RuntimeError(f"Cannot get latest NAV for scheme {scheme_code}.")
-            return {**record, "source": "AMFI_FALLBACK"}
+            payload = {**record, "source": "AMFI_FALLBACK"}
+            with self._nav_cache_lock:
+                self._latest_nav_cache[scheme_code] = (time.time(), payload)
+            return dict(payload)
 
     # ------------------------------------------------------------------
     # Internal Helpers
